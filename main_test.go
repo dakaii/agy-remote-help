@@ -49,4 +49,16 @@ Instance name: example-mac-orbital-mars (find it at https://antigravity.google.c
 			t.Errorf("expected output to contain %q, got:\n%s", want, rendered)
 		}
 	}
+
+	var briefReady bytes.Buffer
+	RenderAgyBrief(&briefReady, RecommendedNextCommand(st, ""), st, false)
+	if !strings.Contains(briefReady.String(), "READY & AWAKE") {
+		t.Errorf("expected READY & AWAKE in brief output, got: %s", briefReady.String())
+	}
+
+	var briefStopped bytes.Buffer
+	RenderAgyBrief(&briefStopped, RecommendedNextCommand(stopped, ""), stopped, false)
+	if !strings.Contains(briefStopped.String(), "agy remote-control start && caffeinate -is") {
+		t.Errorf("expected start+caffeinate in stopped brief output, got: %s", briefStopped.String())
+	}
 }

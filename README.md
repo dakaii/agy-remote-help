@@ -14,6 +14,7 @@ go build -o ~/.local/bin/agy-remote-help .
 
 ```sh
 agy-remote-help                # Show live daemon/caffeinate status + all commands
+agy-remote-help --brief        # Fast one-line startup reminder for ~/.zshrc
 agy-remote-help --copy         # Also copy the recommended command right now to clipboard
 agy-remote-help --cmd          # Print only the command needed right now
 agy-remote-help --name my-mac  # Customize --name for `agy remote-control start`

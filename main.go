@@ -27,6 +27,7 @@ type AgyLiveState struct {
 
 func main() {
 	name := flag.String("name", "", "Optional machine instance name for `agy remote-control start --name`")
+	brief := flag.Bool("brief", false, "Print a fast one-line startup reminder suitable for .zshrc")
 	cmdOnly := flag.Bool("cmd", false, "Print only the command needed right now to keep Remote Control awake")
 	copyClip := flag.Bool("copy", false, "Copy the recommended command to the macOS clipboard (pbcopy)")
 	noColor := flag.Bool("no-color", false, "Disable ANSI color output")
@@ -37,8 +38,10 @@ func main() {
 		psOut = string(out)
 	}
 	var statusOut string
-	if out, err := exec.Command("agy", "remote-control", "status").Output(); err == nil {
-		statusOut = string(out)
+	if !*brief {
+		if out, err := exec.Command("agy", "remote-control", "status").Output(); err == nil {
+			statusOut = string(out)
+		}
 	}
 
 	state := ParseAgyLiveState(psOut, statusOut, os.Getpid())
@@ -57,6 +60,10 @@ func main() {
 	}
 
 	useColor := !*noColor && os.Getenv("NO_COLOR") == "" && isStdoutTerminal()
+	if *brief {
+		RenderAgyBrief(os.Stdout, recommended, state, useColor)
+		return
+	}
 	RenderAgyGuide(os.Stdout, *name, recommended, state, *copyClip, useColor)
 }
 
@@ -202,6 +209,28 @@ func joinPIDs(procs []RunningProc) string {
 		out = append(out, strconv.Itoa(p.PID))
 	}
 	return strings.Join(out, " ")
+}
+
+func RenderAgyBrief(w io.Writer, recommended string, state AgyLiveState, color bool) {
+	var bold, green, cyan, dim, reset string
+	if color {
+		bold = "\033[1m"
+		green = "\033[1;32m"
+		cyan = "\033[0;36m"
+		dim = "\033[2m"
+		reset = "\033[0m"
+	}
+	if state.DaemonRunning && len(state.Caffeinates) > 0 {
+		fmt.Fprintf(w, "💡 %sAntigravity remote:%s %sREADY & AWAKE%s (daemon PID %d, caffeinate PID %s)  %s[full guide: agy-remote-help]%s\n",
+			bold, reset, green, reset, state.DaemonPID, joinPIDs(state.Caffeinates), dim, reset)
+		return
+	}
+	note := "daemon stopped"
+	if state.DaemonRunning {
+		note = "daemon running"
+	}
+	fmt.Fprintf(w, "💡 %sAntigravity remote:%s %s%s%s  %s[%s · details/copy: agy-remote-help]%s\n",
+		bold, reset, cyan, recommended, reset, dim, note, reset)
 }
 
 func RenderAgyGuide(w io.Writer, customName, recommended string, state AgyLiveState, copied, color bool) {
