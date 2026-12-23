@@ -18,15 +18,17 @@ type RunningProc struct {
 }
 
 type AgyLiveState struct {
-	DaemonRunning bool
-	DaemonPID     int
-	DaemonElapsed string
-	InstanceName  string
-	Caffeinates   []RunningProc
+	DaemonRunning    bool
+	DaemonPID        int
+	DaemonElapsed    string
+	InstanceName     string
+	Caffeinates      []RunningProc // standalone caffeinate or caffeinate wrapping agy
+	OtherCaffeinates []RunningProc // caffeinate tied to another tool (e.g. cursor-agent)
 }
 
 func main() {
 	name := flag.String("name", "", "Optional machine instance name for `agy remote-control start --name`")
+	keepDisplay := flag.Bool("display", false, "Use `caffeinate -dims` to keep the display awake too (useful for Simulator UI)")
 	brief := flag.Bool("brief", false, "Print a fast one-line startup reminder suitable for .zshrc")
 	cmdOnly := flag.Bool("cmd", false, "Print only the command needed right now to keep Remote Control awake")
 	copyClip := flag.Bool("copy", false, "Copy the recommended command to the macOS clipboard (pbcopy)")
@@ -45,7 +47,7 @@ func main() {
 	}
 
 	state := ParseAgyLiveState(psOut, statusOut, os.Getpid())
-	recommended := RecommendedNextCommand(state, *name)
+	recommended := RecommendedNextCommand(state, *name, *keepDisplay)
 
 	if *copyClip {
 		if err := copyToClipboard(recommended); err != nil {
@@ -124,15 +126,24 @@ func ParseAgyLiveState(psOutput, statusOutput string, selfPID int) AgyLiveState 
 		if !ok {
 			continue
 		}
+		args = strings.TrimSpace(args)
+		if args == "" || strings.Contains(args, "agy-remote-help") {
+			continue
+		}
 		exe, exeArgs := splitExecutableAndArgs(args)
 		base := filepath.Base(exe)
 
 		if base == "caffeinate" {
-			st.Caffeinates = append(st.Caffeinates, RunningProc{
+			proc := RunningProc{
 				PID:     pid,
 				Elapsed: etime,
 				Command: args,
-			})
+			}
+			if isGeneralOrAgyCaffeinate(exeArgs) {
+				st.Caffeinates = append(st.Caffeinates, proc)
+			} else {
+				st.OtherCaffeinates = append(st.OtherCaffeinates, proc)
+			}
 			continue
 		}
 
@@ -150,15 +161,38 @@ func ParseAgyLiveState(psOutput, statusOutput string, selfPID int) AgyLiveState 
 	return st
 }
 
-func RecommendedNextCommand(state AgyLiveState, customName string) string {
+// isGeneralOrAgyCaffeinate returns true when caffeinate has no wrapped utility
+// (standalone keep-awake like `caffeinate -is`) or wraps `agy`/`antigravity`.
+func isGeneralOrAgyCaffeinate(exeArgs string) bool {
+	fields := strings.Fields(exeArgs)
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		if f == "-t" || f == "-w" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(f, "-") {
+			continue
+		}
+		targetBase := filepath.Base(f)
+		return targetBase == "agy" || targetBase == "antigravity"
+	}
+	return true
+}
+
+func RecommendedNextCommand(state AgyLiveState, customName string, keepDisplay bool) string {
+	caffCmd := "caffeinate -is"
+	if keepDisplay {
+		caffCmd = "caffeinate -dims"
+	}
 	startPart := "agy remote-control start"
-	if strings.TrimSpace(customName) != "" {
-		startPart += " --name " + shellQuoteIfNeeded(strings.TrimSpace(customName))
+	if s := strings.TrimSpace(customName); s != "" {
+		startPart += " --name " + shellQuoteIfNeeded(s)
 	}
 	if state.DaemonRunning && strings.TrimSpace(customName) == "" {
-		return "caffeinate -is"
+		return caffCmd
 	}
-	return startPart + " && caffeinate -is"
+	return startPart + " && " + caffCmd
 }
 
 func shellQuoteIfNeeded(s string) string {
@@ -211,26 +245,68 @@ func joinPIDs(procs []RunningProc) string {
 	return strings.Join(out, " ")
 }
 
+func formatDaemonSummary(state AgyLiveState) string {
+	if state.DaemonPID > 0 {
+		s := fmt.Sprintf("PID %d", state.DaemonPID)
+		if state.DaemonElapsed != "" {
+			s += ", up " + state.DaemonElapsed
+		}
+		return s
+	}
+	if state.DaemonElapsed != "" {
+		return "up " + state.DaemonElapsed
+	}
+	return ""
+}
+
 func RenderAgyBrief(w io.Writer, recommended string, state AgyLiveState, color bool) {
-	var bold, green, cyan, dim, reset string
+	var bold, green, yellow, cyan, dim, reset string
 	if color {
 		bold = "\033[1m"
 		green = "\033[1;32m"
+		yellow = "\033[1;33m"
 		cyan = "\033[0;36m"
 		dim = "\033[2m"
 		reset = "\033[0m"
 	}
+
+	daemonInfo := formatDaemonSummary(state)
+
 	if state.DaemonRunning && len(state.Caffeinates) > 0 {
-		fmt.Fprintf(w, "💡 %sAntigravity remote:%s %sREADY & AWAKE%s (daemon PID %d, caffeinate PID %s)  %s[full guide: agy-remote-help]%s\n",
-			bold, reset, green, reset, state.DaemonPID, joinPIDs(state.Caffeinates), dim, reset)
+		detail := "caffeinate PID " + joinPIDs(state.Caffeinates)
+		if daemonInfo != "" {
+			detail = "daemon " + daemonInfo + " · " + detail
+		}
+		fmt.Fprintf(w, "💡 %sAntigravity remote:%s %sREADY & AWAKE%s (%s)  %s[full guide: agy-remote-help]%s\n",
+			bold, reset, green, reset, detail, dim, reset)
 		return
 	}
-	note := "daemon stopped"
+
 	if state.DaemonRunning {
-		note = "daemon running"
+		var details []string
+		if daemonInfo != "" {
+			details = append(details, daemonInfo)
+		}
+		action := "keep awake"
+		if len(state.OtherCaffeinates) > 0 {
+			details = append(details, "only external caffeinate PID "+joinPIDs(state.OtherCaffeinates))
+			action = "keep awake independently"
+		} else {
+			details = append(details, "no caffeinate, Mac may sleep")
+		}
+		fmt.Fprintf(w, "💡 %sAntigravity remote:%s %sDAEMON RUNNING%s (%s) → %s: %s%s%s  %s[details/copy: agy-remote-help]%s\n",
+			bold, reset, yellow, reset, strings.Join(details, " · "), action, cyan, recommended, reset, dim, reset)
+		return
 	}
-	fmt.Fprintf(w, "💡 %sAntigravity remote:%s %s%s%s  %s[%s · details/copy: agy-remote-help]%s\n",
-		bold, reset, cyan, recommended, reset, dim, note, reset)
+
+	detail := "daemon not running · no caffeinate"
+	if len(state.Caffeinates) > 0 {
+		detail = "daemon not running · caffeinate PID " + joinPIDs(state.Caffeinates) + " active"
+	} else if len(state.OtherCaffeinates) > 0 {
+		detail = "daemon not running · external caffeinate PID " + joinPIDs(state.OtherCaffeinates) + " active"
+	}
+	fmt.Fprintf(w, "💡 %sAntigravity remote:%s %sSTOPPED%s (%s) → start: %s%s%s  %s[details/copy: agy-remote-help]%s\n",
+		bold, reset, yellow, reset, detail, cyan, recommended, reset, dim, reset)
 }
 
 func RenderAgyGuide(w io.Writer, customName, recommended string, state AgyLiveState, copied, color bool) {
@@ -247,13 +323,7 @@ func RenderAgyGuide(w io.Writer, customName, recommended string, state AgyLiveSt
 	fmt.Fprintf(w, "%sAntigravity (`agy`) Remote Control & Keep-Awake — Quick Commands%s\n\n", bold, reset)
 
 	if state.DaemonRunning {
-		pidInfo := ""
-		if state.DaemonPID > 0 {
-			pidInfo = fmt.Sprintf("PID %d", state.DaemonPID)
-			if state.DaemonElapsed != "" {
-				pidInfo += ", up " + state.DaemonElapsed
-			}
-		}
+		pidInfo := formatDaemonSummary(state)
 		fmt.Fprintf(w, "%s● Remote Control Daemon: RUNNING%s", green, reset)
 		if pidInfo != "" {
 			fmt.Fprintf(w, " (%s)", pidInfo)
@@ -263,24 +333,47 @@ func RenderAgyGuide(w io.Writer, customName, recommended string, state AgyLiveSt
 			fmt.Fprintf(w, "  • Machine name on antigravity.google.com: %s%s%s\n", bold, state.InstanceName, reset)
 		}
 	} else {
-		fmt.Fprintf(w, "%s○ Remote Control Daemon: not running%s\n", yellow, reset)
+		fmt.Fprintf(w, "%s○ Remote Control Daemon: STOPPED%s (background LaunchAgent not running)\n", yellow, reset)
 	}
 
 	if len(state.Caffeinates) > 0 {
 		for _, c := range state.Caffeinates {
 			fmt.Fprintf(w, "%s● Sleep prevention: ACTIVE%s (PID %d, up %s: %s)\n", green, reset, c.PID, c.Elapsed, c.Command)
 		}
+	} else if len(state.OtherCaffeinates) > 0 {
+		for _, c := range state.OtherCaffeinates {
+			fmt.Fprintf(w, "%s◐ Sleep prevention: TIED TO ANOTHER COMMAND%s (PID %d, up %s: %s)\n", yellow, reset, c.PID, c.Elapsed, c.Command)
+		}
+		fmt.Fprintf(w, "  %s• Note: sleep prevention will end when that command exits; run caffeinate standalone for Antigravity.%s\n", dim, reset)
 	} else {
-		fmt.Fprintf(w, "%s○ Sleep prevention (`caffeinate`): not running%s\n", yellow, reset)
+		fmt.Fprintf(w, "%s○ Sleep prevention (`caffeinate`): NOT RUNNING%s — Mac may sleep when idle and disconnect remote sessions\n", yellow, reset)
 	}
 	fmt.Fprintln(w)
 
-	fmt.Fprintf(w, "%s1. What to run right now (phone/web access to this Mac + Simulator):%s\n", bold, reset)
-	fmt.Fprintf(w, "   %s%s%s\n", cyan, recommended, reset)
-	if copied {
-		fmt.Fprintf(w, "   %s(Copied to clipboard!)%s\n", green, reset)
+	alreadyReady := state.DaemonRunning && len(state.Caffeinates) > 0 && strings.TrimSpace(customName) == ""
+	if alreadyReady {
+		fmt.Fprintf(w, "%s1. Status right now (phone/web access to this Mac + Simulator):%s\n", bold, reset)
+		fmt.Fprintf(w, "   %sAlready running & awake!%s Open https://antigravity.google.com and pick this machine in the instance switcher.\n", green, reset)
+		if copied {
+			fmt.Fprintf(w, "   %s(Copied %q to clipboard!)%s\n", green, recommended, reset)
+		}
+		fmt.Fprintln(w)
+	} else if state.DaemonRunning && strings.TrimSpace(customName) == "" {
+		fmt.Fprintf(w, "%s1. What to run right now (daemon is already running — only sleep prevention is missing):%s\n", bold, reset)
+		fmt.Fprintf(w, "   %s%s%s\n", cyan, recommended, reset)
+		if copied {
+			fmt.Fprintf(w, "   %s(Copied to clipboard!)%s\n", green, reset)
+		}
+		fmt.Fprintf(w, "   %sBecause `agy remote-control` runs as a background LaunchAgent, run `caffeinate` standalone (prevents idle sleep on battery & system sleep on AC).%s\n", dim, reset)
+		fmt.Fprintf(w, "   %sThen open https://antigravity.google.com and pick this machine in the instance switcher.%s\n\n", dim, reset)
+	} else {
+		fmt.Fprintf(w, "%s1. What to run right now (starts background daemon, then keeps this Mac awake):%s\n", bold, reset)
+		fmt.Fprintf(w, "   %s%s%s\n", cyan, recommended, reset)
+		if copied {
+			fmt.Fprintf(w, "   %s(Copied to clipboard!)%s\n", green, reset)
+		}
+		fmt.Fprintf(w, "   %sThen open https://antigravity.google.com and pick this machine in the instance switcher.%s\n\n", dim, reset)
 	}
-	fmt.Fprintf(w, "   %sThen open https://antigravity.google.com and pick this machine in the instance switcher.%s\n\n", dim, reset)
 
 	startName := "my-mac"
 	if strings.TrimSpace(customName) != "" {
@@ -289,7 +382,7 @@ func RenderAgyGuide(w io.Writer, customName, recommended string, state AgyLiveSt
 	fmt.Fprintf(w, "%s2. Full Remote Control daemon commands (background LaunchAgent):%s\n", bold, reset)
 	fmt.Fprintf(w, "   %sagy remote-control start --name %s%s   %s# Register/start (or rename) persistent daemon%s\n", cyan, shellQuoteIfNeeded(startName), reset, dim, reset)
 	fmt.Fprintf(w, "   %sagy remote-control status%s                  %s# Show daemon PID & instance name%s\n", cyan, reset, dim, reset)
-	fmt.Fprintf(w, "   %scaffeinate -is%s                             %s# Keep Mac awake on AC power (screen can turn off)%s\n", cyan, reset, dim, reset)
+	fmt.Fprintf(w, "   %scaffeinate -is%s                             %s# Keep Mac awake on battery (idle) & AC (system); display can sleep%s\n", cyan, reset, dim, reset)
 	fmt.Fprintf(w, "   %scaffeinate -dims%s                           %s# Keep Mac + display awake (useful for Simulator UI)%s\n\n", cyan, reset, dim, reset)
 
 	fmt.Fprintf(w, "%s3. Other modes:%s\n", bold, reset)
